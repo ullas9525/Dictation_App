@@ -17,7 +17,12 @@ import 'browser_context.dart';
 import 'device_platform.dart';
 import 'local_file.dart';
 import 'temp_dir.dart';
+import 'web_desktop.dart';
 import 'web_support.dart';
+
+/// Bumped after every Settings write so the desktop sidebar can refresh its
+/// key and provider status without polling.
+final ValueNotifier<int> settingsRevision = ValueNotifier<int>(0);
 
 // --- Floating dictation bubble (Android) ---
 //
@@ -301,6 +306,10 @@ String _stripMarkdown(String text) {
       .trim();
 }
 
+/// Public wrapper so the desktop workspace can export the same plain text
+/// the mobile Copy button uses.
+String stripMarkdown(String text) => _stripMarkdown(text);
+
 void main() {
   runApp(
     MultiProvider(
@@ -428,6 +437,24 @@ class NoteProvider with ChangeNotifier {
     _polishedTranscriptTranslated = newNote;
     if (providerName != null) _polishedProviderName = providerName;
     if (model != null) _polishedModel = model;
+    notifyListeners();
+  }
+
+  /// Drops the in-memory note back to the empty placeholders.
+  void clearNote() {
+    _rawTranscript = 'Record a new note from the Home screen.';
+    _cleanedTranscript = 'Your cleaned note will appear here.';
+    _polishedTranscript = 'Your polished note will appear here.';
+    _rawTranscriptTranslated = '';
+    _cleanedTranscriptTranslated = '';
+    _polishedTranscriptTranslated = '';
+    _rawProviderName = '';
+    _rawModel = '';
+    _cleanedProviderName = '';
+    _cleanedModel = '';
+    _polishedProviderName = '';
+    _polishedModel = '';
+    _isPolishing = false;
     notifyListeners();
   }
 
@@ -1153,26 +1180,32 @@ class VoiceNotesApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final ThemeMode mode = Provider.of<ThemeProvider>(context).themeMode;
     return MaterialApp(
-      title: 'Voice Notes App',
+      title: kIsWeb ? 'Voice Notes' : 'Voice Notes App',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.light,
-        colorSchemeSeed: Colors.red,
-        scaffoldBackgroundColor: Colors.grey.shade100,
-        appBarTheme: AppBarTheme(
-          elevation: 0,
-          backgroundColor: Colors.grey.shade100,
-          foregroundColor: Colors.black,
-        ),
-      ),
-      darkTheme: ThemeData(
-        useMaterial3: true,
-        brightness: Brightness.dark,
-        colorSchemeSeed: Colors.red,
-      ),
-      themeMode: Provider.of<ThemeProvider>(context).themeMode,
+      theme: kIsWeb
+          ? webDesktopTheme(Brightness.light)
+          : ThemeData(
+              useMaterial3: true,
+              brightness: Brightness.light,
+              colorSchemeSeed: Colors.red,
+              scaffoldBackgroundColor: Colors.grey.shade100,
+              appBarTheme: AppBarTheme(
+                elevation: 0,
+                backgroundColor: Colors.grey.shade100,
+                foregroundColor: Colors.black,
+              ),
+            ),
+      darkTheme: kIsWeb
+          ? webDesktopTheme(Brightness.dark)
+          : ThemeData(
+              useMaterial3: true,
+              brightness: Brightness.dark,
+              colorSchemeSeed: Colors.red,
+            ),
+      themeMode: mode,
+      builder: kIsWeb ? desktopSnackBarBuilder : null,
       home: const MainScreen(),
     );
   }
@@ -1210,6 +1243,7 @@ class _MainScreenState extends State<MainScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (kIsWeb) return const WebDesktopShell();
     final List<Widget> widgetOptions = <Widget>[
       HomePage(onNoteProcessed: _onNoteProcessed, onNavigateToSettings: _navigateToSettings),
       const NotePage(),
@@ -3096,6 +3130,7 @@ class _SettingsPageState extends State<SettingsPage>
         OverlayPrefs.targetFormat, _overlayTargetFormat.name);
     await prefs.setString(
         OverlayPrefs.targetApps, overlayTargetAppsValue(_overlayTargetApps));
+    settingsRevision.value++;
   }
 
   @override
@@ -3111,9 +3146,289 @@ class _SettingsPageState extends State<SettingsPage>
   }
 
   // --- MODIFIED: The entire build method for the new UI ---
+  Widget _panel(Widget child) {
+    final Color border = Theme.of(context).dividerColor;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: Theme.of(context).colorScheme.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: border),
+      ),
+      child: child,
+    );
+  }
+
+  Widget _buildWebSettings(ThemeProvider themeProvider) {
+    final Widget speech = _panel(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionTitle('Speech-to-text'),
+        const SizedBox(height: 12),
+        const Text('Groq API key', style: TextStyle(fontSize: 13)),
+        const SizedBox(height: 6),
+        TextField(
+          obscureText: true,
+          controller: _groqKeyController,
+          decoration: const InputDecoration(
+            hintText: 'Paste your Groq API key',
+          ),
+          onChanged: (String value) {
+            _groqApiKey = value;
+            _scheduleAutoSave();
+          },
+        ),
+        const SizedBox(height: 14),
+        DropdownButtonFormField<String>(
+          value: _selectedSttModel,
+          decoration: const InputDecoration(
+            labelText: 'Whisper model',
+          ),
+          items: _groqSttModels
+              .map((String m) => DropdownMenuItem<String>(value: m, child: Text(m)))
+              .toList(),
+          onChanged: (String? value) {
+            if (value == null) return;
+            setState(() => _selectedSttModel = value);
+            _scheduleAutoSave();
+          },
+        ),
+      ],
+    ));
+
+    final Widget providers = _panel(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(child: _buildSectionTitle('LLM providers and fallback')),
+            IconButton(
+              tooltip: 'Connect a new provider',
+              onPressed: () => _showProviderSheet(),
+              icon: const Icon(Icons.add),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Text(
+          'The starred provider is tried first. Every other connected provider is used if it fails.',
+          style: TextStyle(fontSize: 13, color: Theme.of(context).hintColor, height: 1.4),
+        ),
+        const SizedBox(height: 12),
+        if (!_providersLoaded)
+          const Padding(
+            padding: EdgeInsets.all(12),
+            child: Center(child: CircularProgressIndicator()),
+          )
+        else if (_providers.isEmpty)
+          const Text('No provider connected yet. Use + to add Gemini, OpenRouter, or a custom endpoint.')
+        else
+          ..._providers.map((LlmProvider provider) => _buildProviderRow(provider)),
+        if (_providers.any((LlmProvider provider) => provider.isOpenRouter)) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _refreshingFreeOpenRouterModels ? null : _handleRefreshOpenRouterModels,
+            icon: _refreshingFreeOpenRouterModels
+                ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2))
+                : const Icon(Icons.refresh, size: 18),
+            label: Text(_refreshingFreeOpenRouterModels ? 'Refreshing free models…' : 'Retry free model list'),
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'Keeps only models whose prompt and completion prices are zero. Last refreshed: ${_formatFreeModelRefreshTime(_openRouterModelsRefreshedAtMs)}.',
+            style: TextStyle(fontSize: 12, color: Theme.of(context).hintColor, height: 1.4),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Text(
+          'Flow: ${ProviderRegistry.flowLabel(_providers, _primaryProviderId)}',
+          style: const TextStyle(fontSize: 13, fontStyle: FontStyle.italic),
+        ),
+      ],
+    ));
+
+    final Widget translation = _panel(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionTitle('Translation'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Translate the note'),
+          subtitle: const Text('Keeps the original and adds a translated copy'),
+          value: _enableTranslation,
+          onChanged: (bool value) {
+            setState(() => _enableTranslation = value);
+            _scheduleAutoSave();
+          },
+        ),
+        if (_enableTranslation)
+          DropdownButtonFormField<String>(
+            value: _selectedTargetLanguage,
+            decoration: const InputDecoration(labelText: 'Target language'),
+            items: _targetLanguages
+                .map((String lang) => DropdownMenuItem<String>(value: lang, child: Text(lang)))
+                .toList(),
+            onChanged: (String? value) {
+              if (value == null) return;
+              setState(() => _selectedTargetLanguage = value);
+              _scheduleAutoSave();
+            },
+          ),
+      ],
+    ));
+
+    final Widget clipboard = _panel(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionTitle('Clipboard'),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Auto-copy after processing'),
+          value: _autoCopyEnabled,
+          onChanged: (bool value) {
+            setState(() => _autoCopyEnabled = value);
+            _scheduleAutoSave();
+          },
+        ),
+        if (_autoCopyEnabled)
+          DropdownButtonFormField<String>(
+            value: _autoCopyTarget,
+            decoration: const InputDecoration(labelText: 'Copy target'),
+            items: const [
+              DropdownMenuItem(value: 'clean', child: Text('Clean note')),
+              DropdownMenuItem(value: 'polished', child: Text('Polished note')),
+            ],
+            onChanged: (String? value) {
+              if (value == null) return;
+              setState(() => _autoCopyTarget = value);
+              _scheduleAutoSave();
+            },
+          ),
+      ],
+    ));
+
+    final Widget appearance = _panel(Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildSectionTitle('Appearance'),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            _buildThemeOption(
+              context,
+              'Light',
+              Icons.light_mode,
+              themeProvider.themeMode == ThemeMode.light,
+              () => themeProvider.setThemeMode(ThemeMode.light),
+            ),
+            const SizedBox(width: 12),
+            _buildThemeOption(
+              context,
+              'Dark',
+              Icons.dark_mode,
+              themeProvider.themeMode == ThemeMode.dark,
+              () => themeProvider.setThemeMode(ThemeMode.dark),
+            ),
+          ],
+        ),
+      ],
+    ));
+
+    return Scaffold(
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
+      body: LayoutBuilder(
+        builder: (BuildContext context, BoxConstraints constraints) {
+          final bool wide = constraints.maxWidth >= 900;
+          final Widget columns = wide
+              ? Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        children: [
+                          speech,
+                          const SizedBox(height: 16),
+                          translation,
+                          const SizedBox(height: 16),
+                          clipboard,
+                          const SizedBox(height: 16),
+                          appearance,
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 20),
+                    Expanded(
+                      flex: 2,
+                      child: Column(
+                        children: [
+                          providers,
+                          const SizedBox(height: 16),
+                          _panel(Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _buildSectionTitle('Web browser storage'),
+                              const SizedBox(height: 8),
+                              const Text(webApiKeyNotice, style: TextStyle(fontSize: 13, height: 1.45)),
+                            ],
+                          )),
+                          const SizedBox(height: 16),
+                          _panel(Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              _buildSectionTitle('Floating dictation bubble'),
+                              const SizedBox(height: 8),
+                              _buildOverlaySection(),
+                              const SizedBox(height: 12),
+                              _buildPrivacyDisclosure(),
+                            ],
+                          )),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              : Column(
+                  children: [
+                    speech,
+                    const SizedBox(height: 16),
+                    providers,
+                    const SizedBox(height: 16),
+                    _panel(const Text(webApiKeyNotice, style: TextStyle(fontSize: 13, height: 1.45))),
+                    const SizedBox(height: 16),
+                    translation,
+                    const SizedBox(height: 16),
+                    clipboard,
+                    const SizedBox(height: 16),
+                    appearance,
+                    const SizedBox(height: 16),
+                    _buildOverlaySection(),
+                    const SizedBox(height: 16),
+                    _buildPrivacyDisclosure(),
+                  ],
+                );
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(28, 28, 28, 40),
+            children: [
+              Text('Settings', style: Theme.of(context).textTheme.headlineMedium),
+              const SizedBox(height: 6),
+              Text(
+                'Keys, models, and the fallback order are stored in this browser and applied as you edit them.',
+                style: TextStyle(color: Theme.of(context).hintColor, height: 1.4),
+              ),
+              const SizedBox(height: 22),
+              columns,
+            ],
+          );
+        },
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final themeProvider = Provider.of<ThemeProvider>(context);
+    if (kIsWeb) return _buildWebSettings(themeProvider);
 
     return Scaffold(
       appBar: AppBar(
@@ -3599,6 +3914,7 @@ class _SettingsPageState extends State<SettingsPage>
   Future<void> _persistProviders() async {
     final prefs = await SharedPreferences.getInstance();
     await ProviderRegistry.save(prefs, _providers, _primaryProviderId);
+    settingsRevision.value++;
   }
 
   Future<void> _setPrimaryProvider(LlmProvider provider) async {
