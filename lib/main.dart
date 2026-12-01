@@ -1,9 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:record/record.dart';
 import 'package:permission_handler/permission_handler.dart' as ph;
-import 'package:path_provider/path_provider.dart';
-import 'dart:io';
 import 'dart:async';
 import 'dart:convert'; // Import for json decoding
 import 'package:shared_preferences/shared_preferences.dart';
@@ -13,6 +12,12 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
+
+import 'browser_context.dart';
+import 'device_platform.dart';
+import 'local_file.dart';
+import 'temp_dir.dart';
+import 'web_support.dart';
 
 // --- Floating dictation bubble (Android) ---
 //
@@ -174,7 +179,7 @@ class OverlayBridge {
       MethodChannel('dictation_app/overlay_activity');
 
   static Future<OverlayStatus> getStatus() async {
-    if (!Platform.isAndroid) return OverlayStatus.unsupported;
+    if (!isAndroidDevice) return OverlayStatus.unsupported;
     try {
       final Map<String, bool>? result =
           await _settings.invokeMapMethod<String, bool>('getStatus');
@@ -202,7 +207,7 @@ class OverlayBridge {
   /// Puts [text] on the clipboard and queues the accessibility paste.
   /// Returns false when the accessibility service is not running.
   static Future<bool> insertText(String text) async {
-    if (!Platform.isAndroid || text.isEmpty) return false;
+    if (!isAndroidDevice || text.isEmpty) return false;
     try {
       return await _activity.invokeMethod<bool>(
             'insertText',
@@ -215,7 +220,7 @@ class OverlayBridge {
   }
 
   static Future<bool> copyText(String text) async {
-    if (!Platform.isAndroid || text.isEmpty) return false;
+    if (!isAndroidDevice || text.isEmpty) return false;
     try {
       return await _activity.invokeMethod<bool>(
             'copyText',
@@ -228,7 +233,7 @@ class OverlayBridge {
   }
 
   static Future<bool> accessibilityConnected() async {
-    if (!Platform.isAndroid) return false;
+    if (!isAndroidDevice) return false;
     try {
       return await _activity.invokeMethod<bool>('accessibilityConnected') ??
           false;
@@ -239,7 +244,7 @@ class OverlayBridge {
 
   /// Closes the overlay activity (the target app then regains focus).
   static Future<void> closeOverlay() async {
-    if (!Platform.isAndroid) return;
+    if (!isAndroidDevice) return;
     try {
       await _activity.invokeMethod<void>('close');
     } catch (_) {
@@ -248,7 +253,7 @@ class OverlayBridge {
   }
 
   static Future<bool> _invokeBool(MethodChannel channel, String method) async {
-    if (!Platform.isAndroid) return false;
+    if (!isAndroidDevice) return false;
     try {
       return await channel.invokeMethod<bool>(method) ?? false;
     } catch (_) {
@@ -469,6 +474,19 @@ class RecordingProvider with ChangeNotifier {
   String? _audioPath;
   String? get audioPath => _audioPath;
 
+  /// Populated on the web, where the recording is a blob rather than a file.
+  Uint8List? _audioBytes;
+  Uint8List? get audioBytes => _audioBytes;
+
+  String? _audioFilename;
+  String? get audioFilename => _audioFilename;
+
+  AudioEncoder _activeEncoder = AudioEncoder.aacLc;
+
+  /// Set when the microphone cannot start. Cleared on a successful start.
+  String? _lastMicError;
+  String? get lastMicError => _lastMicError;
+
   Duration _duration = Duration.zero;
   Duration get duration => _duration;
 
@@ -501,17 +519,39 @@ class RecordingProvider with ChangeNotifier {
   Future<void> _doInitRecorder() async {
     print("DEBUG: Initializing recorder permissions...");
     try {
-      final status = await ph.Permission.microphone.request();
-      if (status != ph.PermissionStatus.granted) {
-        print("DEBUG: Microphone permission NOT granted");
+      if (kIsWeb && !browserIsSecureContext) {
+        _lastMicError = insecureMicrophoneMessage;
+        _isInitialized = false;
+        notifyListeners();
         return;
       }
 
+      if (!kIsWeb) {
+        final status = await ph.Permission.microphone.request();
+        if (status != ph.PermissionStatus.granted) {
+          _lastMicError = describeMicrophoneFailure('NotAllowedError');
+          print("DEBUG: Microphone permission NOT granted");
+          return;
+        }
+      }
+
       _recorder = AudioRecorder();
+      if (kIsWeb) {
+        final bool granted = await _recorder!.hasPermission();
+        if (!granted) {
+          _lastMicError = describeMicrophoneFailure('NotAllowedError');
+          await _recorder?.dispose();
+          _recorder = null;
+          return;
+        }
+      }
+
       _isInitialized = true;
+      _lastMicError = null;
       print("DEBUG: Recorder initialized");
       notifyListeners();
     } catch (e) {
+      _lastMicError = describeMicrophoneFailure(e);
       print("DEBUG: Error initializing recorder: $e");
     }
   }
@@ -531,7 +571,41 @@ class RecordingProvider with ChangeNotifier {
     _recorderSubscription = _recorder!.onAmplitudeChanged(const Duration(milliseconds: 100)).listen((amp) {
       _decibelLevel = amp.current;
       notifyListeners();
-    });
+    }, onError: (_) {});
+  }
+
+  Future<void> _readWebRecording(String blobUrl) async {
+    try {
+      final http.Response response = await http.get(Uri.parse(blobUrl));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        _lastMicError =
+            'The recording was captured but the browser did not return its audio.';
+        return;
+      }
+      _audioBytes = response.bodyBytes;
+      final String extension = audioExtensionForContentType(
+        response.headers['content-type'],
+        _activeEncoder,
+        web: true,
+      );
+      _audioFilename = replaceFileExtension(
+        _audioFilename ?? 'voice_note.webm',
+        extension,
+      );
+    } catch (e) {
+      _lastMicError = 'The recording could not be read in the browser. $e';
+    }
+  }
+
+  Future<AudioEncoder> _selectEncoder(AudioRecorder recorder) async {
+    if (!kIsWeb) return AudioEncoder.aacLc;
+    final bool opus = await recorder.isEncoderSupported(AudioEncoder.opus);
+    final bool aac = await recorder.isEncoderSupported(AudioEncoder.aacLc);
+    return chooseRecordingEncoder(
+      web: true,
+      opusSupported: opus,
+      aacSupported: aac,
+    );
   }
 
   Future<void> startRecording() async {
@@ -547,36 +621,67 @@ class RecordingProvider with ChangeNotifier {
       await _recorder?.dispose();
       _recorder = AudioRecorder(); // FRESH INSTANCE
 
-      if (await ph.Permission.microphone.isGranted) {
-        Directory tempDir = await getTemporaryDirectory();
-        _audioPath = '${tempDir.path}/voice_note_${DateTime.now().millisecondsSinceEpoch}.m4a';
-
-        print("DEBUG: Starting recording to $_audioPath");
-        
-        final config = RecordConfig(
-          encoder: AudioEncoder.aacLc,  // AAC = ~10x smaller than WAV
-          sampleRate: 16000,
-          numChannels: 1,
-          bitRate: 64000, // 64kbps is plenty for voice
-        );
-
-        await _recorder!.start(config, path: _audioPath!);
-        
-        _isRecording = true;
-        _isSessionActive = true;
-        _isPaused = false;
-        _duration = Duration.zero;
-        
-        _startTimer();
-        _startDecibelSubscription();
-        
-        print("DEBUG: Recorder started successfully");
-        notifyListeners();
-      } else {
+      if (kIsWeb) {
+        if (!browserIsSecureContext) {
+          _lastMicError = insecureMicrophoneMessage;
+          notifyListeners();
+          return;
+        }
+        final bool granted = await _recorder!.hasPermission();
+        if (!granted) {
+          _lastMicError = describeMicrophoneFailure('NotAllowedError');
+          notifyListeners();
+          return;
+        }
+      } else if (!await ph.Permission.microphone.isGranted) {
+        _lastMicError = describeMicrophoneFailure('NotAllowedError');
         print("DEBUG: No permission");
+        notifyListeners();
+        return;
       }
+
+      _activeEncoder = await _selectEncoder(_recorder!);
+      final String extension =
+          recordingFileExtension(_activeEncoder, web: kIsWeb);
+      _audioFilename =
+          'voice_note_${DateTime.now().millisecondsSinceEpoch}.$extension';
+      _audioBytes = null;
+
+      final String outputPath;
+      if (kIsWeb) {
+        // The web recorder ignores the path and returns a blob URL from stop().
+        outputPath = '';
+      } else {
+        final String tempDir = await temporaryDirectoryPath();
+        outputPath = '$tempDir/$_audioFilename';
+      }
+      _audioPath = outputPath.isEmpty ? null : outputPath;
+
+      print("DEBUG: Starting recording to $_audioFilename");
+
+      final config = RecordConfig(
+        encoder: _activeEncoder,
+        sampleRate: 16000,
+        numChannels: 1,
+        bitRate: 64000, // 64kbps is plenty for voice
+      );
+
+      await _recorder!.start(config, path: outputPath);
+
+      _isRecording = true;
+      _isSessionActive = true;
+      _isPaused = false;
+      _duration = Duration.zero;
+      _lastMicError = null;
+
+      _startTimer();
+      _startDecibelSubscription();
+
+      print("DEBUG: Recorder started successfully");
+      notifyListeners();
     } catch (e) {
       print("DEBUG: Error starting recorder: $e");
+      _lastMicError = describeMicrophoneFailure(e);
       _isRecording = false;
       _isSessionActive = false;
       notifyListeners();
@@ -623,6 +728,9 @@ class RecordingProvider with ChangeNotifier {
         if (await _recorder!.isRecording() || await _recorder!.isPaused()) {
           path = await _recorder!.stop();
         }
+        if (kIsWeb && path != null && path.isNotEmpty) {
+          await _readWebRecording(path);
+        }
         await _recorder!.dispose();
         _recorder = null;
       }
@@ -632,6 +740,7 @@ class RecordingProvider with ChangeNotifier {
       _isPaused = false;
       _duration = Duration.zero;
       _decibelLevel = -120.0;
+      if (path != null && path.isNotEmpty) _audioPath = path;
       
       print("DEBUG: Final Stop. Path: $path");
       notifyListeners();
@@ -661,6 +770,8 @@ class RecordingProvider with ChangeNotifier {
       _isSessionActive = false;
       _isPaused = false;
       _audioPath = null;
+      _audioBytes = null;
+      _audioFilename = null;
       _duration = Duration.zero;
       _decibelLevel = -120.0;
       notifyListeners();
@@ -915,19 +1026,19 @@ class ProviderRegistry {
   /// registry is seeded from the legacy flat settings.
   static Future<List<LlmProvider>> load(SharedPreferences prefs) async {
     final String? raw = prefs.getString(_providersKey);
-    if (raw == null) return _migrateLegacy(prefs);
+    if (raw == null) return await _migrateLegacy(prefs);
 
     List<LlmProvider> providers;
     try {
       final dynamic decoded = jsonDecode(raw);
-      if (decoded is! List) return _migrateLegacy(prefs);
+      if (decoded is! List) return await _migrateLegacy(prefs);
       providers = decoded
           .whereType<Map<String, dynamic>>()
           .map(LlmProvider.fromJson)
           .where((LlmProvider p) => p.id.isNotEmpty && p.baseUrl.isNotEmpty)
           .toList();
     } catch (_) {
-      return _migrateLegacy(prefs);
+      return await _migrateLegacy(prefs);
     }
     for (final LlmProvider p in providers) {
       p.normalize();
@@ -1019,6 +1130,24 @@ class ProviderRegistry {
 }
 
 // --- Main Application Widget ---
+class ResponsiveBody extends StatelessWidget {
+  final Widget child;
+  final double maxWidth;
+
+  const ResponsiveBody({super.key, required this.child, this.maxWidth = 880});
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxWidth: maxWidth),
+        child: child,
+      ),
+    );
+  }
+}
+
 class VoiceNotesApp extends StatelessWidget {
   const VoiceNotesApp({super.key});
 
@@ -1153,25 +1282,58 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   Future<void> _pickAndUploadAudio() async {
-    FilePickerResult? result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['wav', 'mp3', 'm4a', 'aac', 'ogg'],
-    );
-    if (result != null && result.files.single.path != null) {
-      String path = result.files.single.path!;
-      if (mounted) {
-        final noteProvider = Provider.of<NoteProvider>(context, listen: false);
-        final transcripts = await Navigator.push<Map<String, String>>(
-          context,
-          MaterialPageRoute(builder: (context) => TranscribePage(audioPath: path)),
+    try {
+      final FilePickerResult? result = await FilePicker.platform.pickFiles(
+        type: FileType.custom,
+        allowedExtensions: const <String>[
+          'wav',
+          'mp3',
+          'm4a',
+          'aac',
+          'ogg',
+          'webm',
+          'mp4',
+          'flac',
+        ],
+        withData: kIsWeb,
+      );
+      if (result == null || !mounted) return;
+      final PlatformFile file = result.files.single;
+      final Uint8List? bytes = file.bytes;
+      final String? path = file.path;
+      if (kIsWeb && (bytes == null || bytes.isEmpty)) {
+        _showHomeMessage(
+          'The browser did not provide that audio file. Try a smaller file.',
         );
-        if (transcripts != null) {
-          noteProvider.updateTranscripts(transcripts);
-          _autoCopyResult(noteProvider);
-          widget.onNoteProcessed();
-        }
+        return;
+      }
+      if (!kIsWeb && (path == null || path.isEmpty)) return;
+
+      final noteProvider = Provider.of<NoteProvider>(context, listen: false);
+      final transcripts = await Navigator.push<Map<String, String>>(
+        context,
+        MaterialPageRoute(
+          builder: (context) => TranscribePage(
+            audioPath: path ?? file.name,
+            audioBytes: bytes,
+            audioFilename: file.name,
+          ),
+        ),
+      );
+      if (transcripts != null && mounted) {
+        noteProvider.updateTranscripts(transcripts);
+        _autoCopyResult(noteProvider);
+        widget.onNoteProcessed();
+      }
+    } catch (e) {
+      if (mounted) {
+        _showHomeMessage('Could not open that audio file.');
       }
     }
+  }
+
+  void _showHomeMessage(String message) {
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
   }
 
   Future<void> _autoCopyResult(NoteProvider noteProvider) async {
@@ -1180,10 +1342,18 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
     if (!enabled) return;
     final target = prefs.getString('auto_copy_target') ?? 'polished';
     final text = target == 'clean' ? noteProvider.cleanedTranscript : noteProvider.polishedTranscript;
-    await Clipboard.setData(ClipboardData(text: _stripMarkdown(text)));
+    final bool copied = await copyPlainText(
+      () => Clipboard.setData(ClipboardData(text: _stripMarkdown(text))),
+    );
     if (mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('${target == 'clean' ? 'Clean' : 'Polish'} note copied to clipboard 📋')),
+        SnackBar(
+          content: Text(
+            copied
+                ? '${target == 'clean' ? 'Clean' : 'Polish'} note copied to clipboard 📋'
+                : 'The browser blocked clipboard access. Use Copy on the note.',
+          ),
+        ),
       );
     }
   }
@@ -1280,11 +1450,28 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
       return;
     }
 
+    if (kIsWeb &&
+        (recorder.audioBytes == null || recorder.audioBytes!.isEmpty)) {
+      if (mounted) {
+        _showHomeMessage(
+          recorder.lastMicError ??
+              'The recording could not be read. Please try again.',
+        );
+      }
+      return;
+    }
+
     if (recorder.audioPath != null && mounted) {
       final noteProvider = Provider.of<NoteProvider>(context, listen: false);
       final transcripts = await Navigator.push<Map<String, String>>(
         context,
-        MaterialPageRoute(builder: (context) => TranscribePage(audioPath: recorder.audioPath!)),
+        MaterialPageRoute(
+          builder: (context) => TranscribePage(
+            audioPath: recorder.audioPath!,
+            audioBytes: recorder.audioBytes,
+            audioFilename: recorder.audioFilename,
+          ),
+        ),
       );
       if (transcripts != null) {
         noteProvider.updateTranscripts(transcripts);
@@ -1295,10 +1482,32 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
   }
 
   Future<void> _checkAndStart(RecordingProvider recorder) async {
-    if (!recorder.isInitialized) return;
-    // Direct cloud architecture: no server health check needed.
     _animationController.forward();
     await recorder.startRecording();
+    if (!mounted) return;
+    if (!recorder.isSessionActive) {
+      _animationController.reverse();
+      _showHomeMessage(
+        recorder.lastMicError ??
+            'The microphone could not start. Check the browser permission and try again.',
+      );
+    }
+  }
+
+  bool _shortcutBlocked() {
+    final BuildContext? focusContext = FocusManager.instance.primaryFocus?.context;
+    if (focusContext == null) return false;
+    return focusContext.findAncestorWidgetOfExactType<EditableText>() != null ||
+        focusContext.findAncestorWidgetOfExactType<ButtonStyleButton>() != null;
+  }
+
+  void _toggleRecording(RecordingProvider recorder) {
+    if (_shortcutBlocked()) return;
+    if (recorder.isSessionActive) {
+      _stopAndProcessRecording(recorder);
+    } else {
+      _checkAndStart(recorder);
+    }
   }
 
   @override
@@ -1308,7 +1517,23 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
 
     return Consumer<RecordingProvider>(
       builder: (context, recorder, child) {
-        return Scaffold(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.space): () =>
+                _toggleRecording(recorder),
+            const SingleActivator(LogicalKeyboardKey.keyR, control: true): () =>
+                _toggleRecording(recorder),
+            const SingleActivator(LogicalKeyboardKey.keyR, meta: true): () =>
+                _toggleRecording(recorder),
+            const SingleActivator(LogicalKeyboardKey.escape): () {
+              if (!_shortcutBlocked() && recorder.isSessionActive) {
+                recorder.cancelRecording();
+              }
+            },
+          },
+          child: Focus(
+            autofocus: true,
+            child: Scaffold(
           appBar: AppBar(
             title: const Text('New Note'),
             centerTitle: true,
@@ -1324,7 +1549,9 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                     colors: isDarkMode ? [Colors.grey[900]!, Colors.grey[850]!] : [Colors.grey.shade100, Colors.white],
                   ),
                 ),
-                child: Padding(
+                child: ResponsiveBody(
+                  maxWidth: 720,
+                  child: Padding(
                   padding: const EdgeInsets.all(16.0),
                   child: Column(
                     children: [
@@ -1443,14 +1670,22 @@ class _HomePageState extends State<HomePage> with TickerProviderStateMixin {
                                 ),
                         ),
                       ),
+                      if (kIsWeb)
+                        Text(
+                          'Space or Ctrl/⌘+R starts and stops. Esc cancels.',
+                          style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                        ),
                       const SizedBox(height: 20),
                     ],
                   ),
                 ),
+                ),
               ),
             ],
           ),
-        );
+        ),
+            ),
+          );
       },
     );
   }
@@ -1790,7 +2025,127 @@ class _NotePageState extends State<NotePage> with SingleTickerProviderStateMixin
     super.dispose();
   }
 
-  // --- MODIFIED: The entire build method for the new UI ---
+  String _noteTextForTab(NoteProvider noteProvider) {
+    final int tab = _tabController.index;
+    final String text = tab == 0
+        ? (_showTranslated
+            ? noteProvider.rawTranscriptTranslated
+            : noteProvider.rawTranscript)
+        : tab == 1
+            ? (_showTranslated
+                ? noteProvider.cleanedTranscriptTranslated
+                : noteProvider.cleanedTranscript)
+            : (_showTranslated
+                ? noteProvider.polishedTranscriptTranslated
+                : noteProvider.polishedTranscript);
+    return _stripMarkdown(text);
+  }
+
+  Future<void> _copyActiveTab(NoteProvider noteProvider) async {
+    final bool copied = await copyPlainText(
+      () => Clipboard.setData(
+        ClipboardData(text: _noteTextForTab(noteProvider)),
+      ),
+    );
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          copied
+              ? 'Copied!'
+              : 'The browser blocked clipboard access. Select the text and copy it manually.',
+        ),
+      ),
+    );
+  }
+
+  Widget _buildNoteActions(NoteProvider noteProvider) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16.0),
+      child: Row(
+        children: [
+          Expanded(
+            child: ElevatedButton.icon(
+              onPressed: () => _copyActiveTab(noteProvider),
+              icon: const Icon(Icons.copy, size: 18),
+              label: const Text('Copy'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.grey.shade700,
+                foregroundColor: Colors.white,
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
+                minimumSize: const Size(0, 50),
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: _isEditing
+                ? ElevatedButton.icon(
+                    onPressed: () => setState(() => _isEditing = false),
+                    icon: const Icon(Icons.check, size: 18),
+                    label: const Text('Save'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.green,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
+                      minimumSize: const Size(0, 50),
+                    ),
+                  )
+                : ElevatedButton.icon(
+                    onPressed: () => setState(() => _isEditing = true),
+                    icon: const Icon(Icons.edit, size: 18),
+                    label: const Text('Edit'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.red,
+                      foregroundColor: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
+                      minimumSize: const Size(0, 50),
+                    ),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTranscriptView(NoteProvider noteProvider) {
+    return TabBarView(
+      controller: _tabController,
+      children: [
+        _isEditing
+            ? _buildEditableCard(context, _rawController, onChanged: (String v) {
+                _lastRaw = v;
+                if (_showTranslated) {
+                  noteProvider.updateRawTranscriptTranslated(v);
+                } else {
+                  noteProvider.updateRawTranscript(v);
+                }
+              })
+            : _buildReadCard(context, _rawController.text, isMarkdown: false),
+        _isEditing
+            ? _buildEditableCard(context, _cleanedController, onChanged: (String v) {
+                _lastCleaned = v;
+                if (_showTranslated) {
+                  noteProvider.updateCleanedTranscriptTranslated(v);
+                } else {
+                  noteProvider.updateCleanedTranscript(v);
+                }
+              })
+            : _buildReadCard(context, _cleanedController.text, isMarkdown: false),
+        _isEditing
+            ? _buildEditableCard(context, _polishedController, onChanged: (String v) {
+                _lastPolished = v;
+                if (_showTranslated) {
+                  noteProvider.updatePolishedNoteTranslated(v);
+                } else {
+                  noteProvider.updatePolishedNote(v);
+                }
+              })
+            : _buildReadCard(context, _polishedController.text, isMarkdown: true),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Consumer<NoteProvider>(
@@ -1799,7 +2154,16 @@ class _NotePageState extends State<NotePage> with SingleTickerProviderStateMixin
         _syncControllers(noteProvider);
         final bool hasTranslation = noteProvider.rawTranscriptTranslated.isNotEmpty;
 
-        return Scaffold(
+        return CallbackShortcuts(
+          bindings: <ShortcutActivator, VoidCallback>{
+            const SingleActivator(LogicalKeyboardKey.keyC, control: true, shift: true):
+                () => _copyActiveTab(noteProvider),
+            const SingleActivator(LogicalKeyboardKey.keyC, meta: true, shift: true):
+                () => _copyActiveTab(noteProvider),
+          },
+          child: Focus(
+            autofocus: true,
+            child: Scaffold(
           appBar: AppBar(
             title: const Text('Note'),
             centerTitle: true,
@@ -1843,126 +2207,51 @@ class _NotePageState extends State<NotePage> with SingleTickerProviderStateMixin
               unselectedLabelColor: Colors.grey,
             ),
           ),
-          body: Padding(
-            padding: const EdgeInsets.all(16.0),
-            child: Column(
-              children: [
-                Expanded(
-                  child: TabBarView(
-                    controller: _tabController,
-                    children: [
-                      // Tab 0: Raw Transcript
-                      _isEditing
-                          ? _buildEditableCard(context, _rawController,
-                              onChanged: (v) {
-                                _lastRaw = v;
-                                if (_showTranslated) {
-                                  noteProvider.updateRawTranscriptTranslated(v);
-                                } else {
-                                  noteProvider.updateRawTranscript(v);
-                                }
-                              })
-                          : _buildReadCard(context, _rawController.text, isMarkdown: false),
-                      // Tab 1: Cleaned
-                      _isEditing
-                          ? _buildEditableCard(context, _cleanedController,
-                              onChanged: (v) {
-                                _lastCleaned = v;
-                                if (_showTranslated) {
-                                  noteProvider.updateCleanedTranscriptTranslated(v);
-                                } else {
-                                  noteProvider.updateCleanedTranscript(v);
-                                }
-                              })
-                          : _buildReadCard(context, _cleanedController.text, isMarkdown: false),
-                      // Tab 2: Polished Note (Markdown rendered)
-                      _isEditing
-                          ? _buildEditableCard(context, _polishedController,
-                              onChanged: (v) {
-                                _lastPolished = v;
-                                if (_showTranslated) {
-                                  noteProvider.updatePolishedNoteTranslated(v);
-                                } else {
-                                  noteProvider.updatePolishedNote(v);
-                                }
-                              })
-                          : _buildReadCard(context, _polishedController.text, isMarkdown: true),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 12),
-                // --- Which brain (provider + model) produced this tab ---
-                _buildProviderInfo(noteProvider),
-                // --- Bottom Action Bar: Copy + Edit/Save ---
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 16.0),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: ElevatedButton.icon(
-                          onPressed: () {
-                            final tab = _tabController.index;
-                            String text = tab == 0
-                                ? (_showTranslated
-                                    ? noteProvider.rawTranscriptTranslated
-                                    : noteProvider.rawTranscript)
-                                : tab == 1
-                                    ? (_showTranslated
-                                        ? noteProvider.cleanedTranscriptTranslated
-                                        : noteProvider.cleanedTranscript)
-                                    : (_showTranslated
-                                        ? noteProvider.polishedTranscriptTranslated
-                                        : noteProvider.polishedTranscript);
-
-                            // Strip markdown and formatting symbols so only the
-                            // spoken content is pasted.
-                            text = _stripMarkdown(text);
-
-                            Clipboard.setData(ClipboardData(text: text));
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(content: Text('Copied!')),
-                            );
-                          },
-                          icon: const Icon(Icons.copy, size: 18),
-                          label: const Text('Copy'),
-                          style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.grey.shade700,
-                            foregroundColor: Colors.white,
-                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
-                            minimumSize: const Size(0, 50),
-                          ),
+          body: LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              final bool wide = constraints.maxWidth >= 1000;
+              final Widget transcript = _buildTranscriptView(noteProvider);
+              final Widget actions = Column(
+                mainAxisSize: wide ? MainAxisSize.max : MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _buildProviderInfo(noteProvider),
+                  if (wide) const Spacer(),
+                  _buildNoteActions(noteProvider),
+                  if (kIsWeb)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        'Ctrl+Shift+C or ⌘⇧C copies this tab.',
+                        style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+                      ),
+                    ),
+                ],
+              );
+              return ResponsiveBody(
+                maxWidth: wide ? 1120 : 880,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: wide
+                      ? Row(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Expanded(child: transcript),
+                            const SizedBox(width: 20),
+                            SizedBox(width: 300, child: actions),
+                          ],
+                        )
+                      : Column(
+                          children: [
+                            Expanded(child: transcript),
+                            const SizedBox(height: 12),
+                            actions,
+                          ],
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _isEditing
-                            ? ElevatedButton.icon(
-                                onPressed: () => setState(() => _isEditing = false),
-                                icon: const Icon(Icons.check, size: 18),
-                                label: const Text('Save'),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.green,
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
-                                  minimumSize: const Size(0, 50),
-                                ),
-                              )
-                            : ElevatedButton.icon(
-                                onPressed: () => setState(() => _isEditing = true),
-                                icon: const Icon(Icons.edit, size: 18),
-                                label: const Text('Edit'),
-                                style: ElevatedButton.styleFrom(
-                                  backgroundColor: Colors.red,
-                                  foregroundColor: Colors.white,
-                                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(30)),
-                                  minimumSize: const Size(0, 50),
-                                ),
-                              ),
-                      ),
-                    ],
-                  ),
                 ),
-              ],
+              );
+            },
+          ),
             ),
           ),
         );
@@ -2233,7 +2522,14 @@ enum ProcessingStep { uploading, processing, completed }
 
 class TranscribePage extends StatefulWidget {
   final String audioPath;
-  const TranscribePage({super.key, required this.audioPath});
+  final Uint8List? audioBytes;
+  final String? audioFilename;
+  const TranscribePage({
+    super.key,
+    required this.audioPath,
+    this.audioBytes,
+    this.audioFilename,
+  });
 
   @override
   State<TranscribePage> createState() => _TranscribePageState();
@@ -2279,8 +2575,12 @@ class _TranscribePageState extends State<TranscribePage> {
       final service = TranscriptionService();
 
       // Stage 1: Whisper STT — skipped when the audio was already transcribed.
-      final ProviderResult sttResult =
-          _sttResult ?? await service.transcribe(widget.audioPath);
+      final ProviderResult sttResult = _sttResult ??
+          await service.transcribe(
+            widget.audioPath,
+            audioBytes: widget.audioBytes,
+            filename: widget.audioFilename,
+          );
       _sttResult = sttResult;
       final String rawTranscript = sttResult.content;
 
@@ -2820,9 +3120,23 @@ class _SettingsPageState extends State<SettingsPage>
         title: const Text('Settings'),
         centerTitle: true,
       ),
-      body: ListView(
+      body: ResponsiveBody(
+        maxWidth: 840,
+        child: ListView(
         padding: const EdgeInsets.all(16.0),
         children: [
+          if (kIsWeb) ...[
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.orange.withValues(alpha: 0.08),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.orange.shade300),
+              ),
+              child: const Text(webApiKeyNotice, style: TextStyle(fontSize: 13)),
+            ),
+            const SizedBox(height: 16),
+          ],
           _buildSectionTitle('AI Configuration'),
           const SizedBox(height: 8),
           Container(
@@ -3069,6 +3383,7 @@ class _SettingsPageState extends State<SettingsPage>
           const SizedBox(height: 8),
           _buildPrivacyDisclosure(),
         ],
+        ),
       ),
     );
   }
@@ -3410,7 +3725,18 @@ class _SettingsPageState extends State<SettingsPage>
   // --- Floating dictation bubble settings ---
 
   Widget _buildOverlaySection() {
-    final bool android = Platform.isAndroid;
+    if (kIsWeb) {
+      return Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.grey.shade400, width: 1),
+        ),
+        child: const Text(webOverlayNote, style: TextStyle(fontSize: 13)),
+      );
+    }
+    final bool android = isAndroidDevice;
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
@@ -3727,7 +4053,7 @@ class _SettingsPageState extends State<SettingsPage>
     // accessibility service reads this pref on the very next focus event.
     await _persistAllSettings();
 
-    if (!Platform.isAndroid) return;
+    if (!isAndroidDevice) return;
     if (!value) {
       await OverlayBridge.stopOverlay();
       await _refreshOverlayStatus();
@@ -3766,7 +4092,7 @@ class _SettingsPageState extends State<SettingsPage>
     await _persistAllSettings();
     if (!mounted) return;
 
-    if (!Platform.isAndroid) return;
+    if (!isAndroidDevice) return;
     if (value) {
       await OverlayBridge.stopOverlay();
     }
@@ -3961,7 +4287,7 @@ class _SettingsPageState extends State<SettingsPage>
   }
 
   Future<void> _refreshOverlayStatus() async {
-    if (!Platform.isAndroid) {
+    if (!isAndroidDevice) {
       if (mounted) {
         setState(() => _overlayStatus = OverlayStatus.unsupported);
       }
@@ -3982,7 +4308,7 @@ class _SettingsPageState extends State<SettingsPage>
   /// accessibility binding hosts the window), otherwise asks it to re-evaluate
   /// focus so the bubble can appear right away.
   Future<void> _syncOverlayService() async {
-    if (!Platform.isAndroid) return;
+    if (!isAndroidDevice) return;
     if (!_overlayEnabled || _overlayPrivacyMode) {
       // Also clears a bubble left behind by a previous build/session.
       await OverlayBridge.stopOverlay();
@@ -4092,7 +4418,53 @@ class _SettingsPageState extends State<SettingsPage>
   /// Plain-language disclosure of every capability the overlay feature uses.
   /// Keep this text in sync with BubbleOverlay / DictationAccessibilityService
   /// and with TranscriptionService's external calls.
+  Widget _buildWebPrivacyDisclosure() {
+    Widget item(String title, String body) {
+      return Padding(
+        padding: const EdgeInsets.only(bottom: 12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 2),
+            Text(body, style: TextStyle(fontSize: 12.5, color: Colors.grey.shade700)),
+          ],
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: Colors.grey.shade400, width: 1),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          item(
+            'Where your audio and text go',
+            'Recording happens in the browser. Audio is sent to Groq for '
+                'speech-to-text. The transcript is sent to the LLM provider(s) '
+                'you configured for cleaning, polishing and optional translation. '
+                'There is no analytics or telemetry.',
+          ),
+          item(
+            'Where API keys are stored',
+            webApiKeyNotice,
+          ),
+          item(
+            'The floating bubble',
+            webOverlayNote,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildPrivacyDisclosure() {
+    if (kIsWeb) return _buildWebPrivacyDisclosure();
     Widget item(String title, String body) {
       return Padding(
         padding: const EdgeInsets.only(bottom: 12),
@@ -4678,12 +5050,25 @@ class TranscriptionService {
       'Do NOT use Markdown formatting. Output plain text only, with proper capitalization and punctuation.';
 
   /// Stage 1 (public): Transcribe audio using Groq Whisper.
-  Future<ProviderResult> transcribe(String audioPath) async {
+  ///
+  /// [audioBytes] is required on the web, where there is no file path.
+  /// [filename] must use an extension Groq accepts (webm, m4a, wav, mp3, …).
+  Future<ProviderResult> transcribe(
+    String audioPath, {
+    Uint8List? audioBytes,
+    String? filename,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
     final apiKey = prefs.getString('groq_api_key') ?? '';
     final sttModel = prefs.getString('groq_stt_model') ?? 'whisper-large-v3';
     if (apiKey.isEmpty) throw Exception('Groq API Key is not set. Please add it in Settings.');
-    final String text = await _callWhisper(audioPath, apiKey, sttModel);
+    final String text = await _callWhisper(
+      audioPath,
+      apiKey,
+      sttModel,
+      audioBytes: audioBytes,
+      filename: filename,
+    );
     return ProviderResult(content: text, providerName: 'Groq', providerId: 'groq', model: sttModel);
   }
 
@@ -4733,24 +5118,70 @@ class TranscriptionService {
     );
   }
 
-  Future<String> _callWhisper(String audioPath, String apiKey, String sttModel) async {
+  Future<String> _callWhisper(
+    String audioPath,
+    String apiKey,
+    String sttModel, {
+    Uint8List? audioBytes,
+    String? filename,
+  }) async {
     final url = Uri.parse('$_groqBaseUrl/audio/transcriptions');
-    final filename = audioPath.split('/').last;
+    final http.MultipartFile file = await _audioMultipart(
+      audioPath,
+      audioBytes: audioBytes,
+      filename: filename,
+    );
 
-    final file = await http.MultipartFile.fromPath('file', audioPath, filename: filename);
+    // Authorization is the only extra header. Groq's browser preflight allows
+    // that header and Content-Type, which the multipart request sets itself.
     final request = http.MultipartRequest('POST', url)
       ..headers['Authorization'] = 'Bearer $apiKey'
       ..fields['model'] = sttModel
       ..fields['response_format'] = 'text'
       ..files.add(file);
 
-    final streamed = await request.send().timeout(const Duration(seconds: 60));
-    final response = await http.Response.fromStream(streamed);
+    try {
+      final streamed = await request.send().timeout(const Duration(seconds: 60));
+      final response = await http.Response.fromStream(streamed);
 
-    if (response.statusCode == 200) return response.body.trim();
-    if (response.statusCode == 401) throw Exception('Invalid Groq API Key. Please check Settings.');
-    if (response.statusCode == 429) throw Exception('QUOTA_EXHAUSTED: Groq STT quota reached.');
-    throw Exception('Groq Whisper error (${response.statusCode}): ${response.body}');
+      if (response.statusCode == 200) return response.body.trim();
+      if (response.statusCode == 401) throw Exception('Invalid Groq API Key. Please check Settings.');
+      if (response.statusCode == 429) throw Exception('QUOTA_EXHAUSTED: Groq STT quota reached.');
+      throw Exception('Groq Whisper error (${response.statusCode}): ${response.body}');
+    } on http.ClientException catch (e) {
+      throw Exception(describeBrowserRequestFailure(e));
+    }
+  }
+
+  Future<http.MultipartFile> _audioMultipart(
+    String audioPath, {
+    Uint8List? audioBytes,
+    String? filename,
+  }) async {
+    final String name = (filename != null && filename.trim().isNotEmpty)
+        ? filename.trim()
+        : _filenameFromAudioPath(audioPath);
+    if (audioBytes != null && audioBytes.isNotEmpty) {
+      return http.MultipartFile.fromBytes('file', audioBytes, filename: name);
+    }
+    if (kIsWeb || audioPath.startsWith('blob:')) {
+      final http.Response response = await http.get(Uri.parse(audioPath));
+      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+        throw Exception('Could not read the recording in the browser.');
+      }
+      return http.MultipartFile.fromBytes(
+        'file',
+        response.bodyBytes,
+        filename: name,
+      );
+    }
+    return http.MultipartFile.fromPath('file', audioPath, filename: name);
+  }
+
+  String _filenameFromAudioPath(String path) {
+    if (path.isEmpty || path.startsWith('blob:')) return 'voice_note.webm';
+    final String name = path.split(RegExp(r'[/\\]')).last;
+    return name.isEmpty ? 'voice_note.m4a' : name;
   }
 
   /// The polish prompt, extended with the translation instruction when the user
@@ -4787,40 +5218,44 @@ class TranscriptionService {
       headers['X-Title'] = 'Voice Notes App';
     }
 
-    final response = await http
-        .post(
-          url,
-          headers: headers,
-          body: jsonEncode({
-            'model': model,
-            'messages': [
-              {'role': 'system', 'content': prompt},
-              {'role': 'user', 'content': 'PROCESS THIS TRANSCRIPT:\n\n$transcript'},
-            ],
-            'temperature': 0.3,
-            'max_tokens': 4096,
-          }),
-        )
-        .timeout(const Duration(seconds: 60));
+    try {
+      final response = await http
+          .post(
+            url,
+            headers: headers,
+            body: jsonEncode({
+              'model': model,
+              'messages': [
+                {'role': 'system', 'content': prompt},
+                {'role': 'user', 'content': 'PROCESS THIS TRANSCRIPT:\n\n$transcript'},
+              ],
+              'temperature': 0.3,
+              'max_tokens': 4096,
+            }),
+          )
+          .timeout(const Duration(seconds: 60));
 
-    if (response.statusCode == 200) {
-      final data = jsonDecode(response.body);
-      String content = data['choices'][0]['message']['content'].toString().trim();
-      if (content.startsWith('```')) {
-        final lines = content.split('\n');
-        final stripped = lines.skip(1).toList();
-        if (stripped.isNotEmpty && stripped.last.startsWith('```')) stripped.removeLast();
-        content = stripped.join('\n').trim();
+      if (response.statusCode == 200) {
+        final data = jsonDecode(response.body);
+        String content = data['choices'][0]['message']['content'].toString().trim();
+        if (content.startsWith('```')) {
+          final lines = content.split('\n');
+          final stripped = lines.skip(1).toList();
+          if (stripped.isNotEmpty && stripped.last.startsWith('```')) stripped.removeLast();
+          content = stripped.join('\n').trim();
+        }
+        return content;
       }
-      return content;
+      if (response.statusCode == 401 || response.statusCode == 403) {
+        throw Exception('Invalid ${provider.name} API Key. Please check Settings.');
+      }
+      if (response.statusCode == 429) {
+        throw Exception('${provider.name} quota reached. Try another model or provider.');
+      }
+      throw Exception('${provider.name} LLM error (${response.statusCode}): ${response.body}');
+    } on http.ClientException catch (e) {
+      throw Exception(describeBrowserRequestFailure(e));
     }
-    if (response.statusCode == 401 || response.statusCode == 403) {
-      throw Exception('Invalid ${provider.name} API Key. Please check Settings.');
-    }
-    if (response.statusCode == 429) {
-      throw Exception('${provider.name} quota reached. Try another model or provider.');
-    }
-    throw Exception('${provider.name} LLM error (${response.statusCode}): ${response.body}');
   }
 
   /// Combines one failed provider attempt into a compact error line.
@@ -5296,7 +5731,7 @@ class _OverlayDictationPageState extends State<OverlayDictationPage> {
 
   Future<void> _retryAfterError() async {
     final String? path = _audioPath;
-    if (path != null && File(path).existsSync()) {
+    if (path != null && fileExistsSync(path)) {
       _finishing = true;
       await _finishAndInsert();
     } else {
@@ -5346,8 +5781,7 @@ class _OverlayDictationPageState extends State<OverlayDictationPage> {
     _audioPath = null;
     if (path == null) return;
     try {
-      final File file = File(path);
-      if (await file.exists()) await file.delete();
+      await deleteFileIfExists(path);
     } catch (_) {
       // Temp files are harmless; never fail the sheet for cleanup.
     }

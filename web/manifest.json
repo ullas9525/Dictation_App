@@ -1,12 +1,12 @@
 {
-    "name": "dictation_app",
-    "short_name": "dictation_app",
+    "name": "Voice Notes",
+    "short_name": "Voice Notes",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
-    "orientation": "portrait-primary",
+    "background_color": "#F5F5F5",
+    "theme_color": "#E53935",
+    "description": "Record a voice note, transcribe it with Groq Whisper, and polish it into a structured note.",
+    "orientation": "any",
     "prefer_related_applications": false,
     "icons": [
         {

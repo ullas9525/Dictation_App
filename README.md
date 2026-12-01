@@ -89,7 +89,37 @@ Because professionals, students, and creators are always on the go. Voice notes 
 
    Choose the **Default transcript** (Raw / Clean / Polished) and keep WhatsApp in **Apps that show the bubble**, or add another package name (`*` allows any app). Then open WhatsApp, open the keyboard, and tap the bubble that appears above it: the recorder pill (**✕** cancel · **voice visualizer** · **✓**) starts with the tap; **✓** transcribes and **auto-inserts the default format** with no further prompt. The bubble is hidden whenever the keyboard is closed. If Accessibility is unavailable, the chosen text is copied to the clipboard so it can be pasted manually.
 
-   > The bubble is Android-only. OEM battery optimizers may stop the foreground/accessibility service; reopen Settings → Floating Dictation Bubble to refresh the status. See `KNOWN_ISSUES.md` for the prototype limitations.
+   > The bubble is Android-only. OEM battery optimizers may stop the accessibility service; reopen Settings → Floating Dictation Bubble to refresh the status. See `KNOWN_ISSUES.md` for the prototype limitations.
+
+## Web
+
+The same app runs in a browser. Recording, Groq transcription, cleaning, polishing, translation, and the provider registry all work there. The floating bubble does not: a browser cannot draw an overlay or use an accessibility service. On the web, record from Home and copy the note.
+
+```bash
+flutter run -d chrome
+flutter build web --release --base-href /Dictation_App/
+```
+
+`--base-href` must match the path the site is served from. Use `/` for a local server or a `*.github.io` user site, and `/Dictation_App/` for this repository's GitHub Pages project site. The value has to start and end with `/`.
+
+Browser requirements:
+
+- **Microphone access needs a secure page.** HTTPS and `localhost` work. A plain `http://` host will refuse the microphone.
+- Chrome and Firefox record Opus in a WebM file. Safari records AAC in an MP4 file. If neither format is available, the app records WAV. Groq accepts all three.
+- **API keys stay in this browser's local storage** (`SharedPreferences` on the web) and are sent directly from the page to Groq and the LLM providers you configure. Do not save keys on a shared or public computer. The Settings screen says this when the app is running on the web.
+- Groq, OpenRouter, and Gemini answer browser requests (their CORS preflight allows `Authorization` and `Content-Type`; OpenRouter also allows `HTTP-Referer` and `X-Title`). A custom provider has to allow this site's origin or the browser will block the call.
+
+Keyboard shortcuts on the web: **Space** or **Ctrl/⌘+R** starts and stops recording, **Esc** cancels, and **Ctrl/⌘+Shift+C** copies the note tab you are looking at.
+
+## CI/CD
+
+`.github/workflows/web_ci_cd.yml` runs on pull requests and on pushes to `groq` (the default branch) and `main`.
+
+1. `flutter analyze`, `flutter test`, and `flutter build web --release`.
+2. On a push to `groq` or `main`, the workflow uploads `build/web` and deploys it with GitHub's Pages actions (`configure-pages`, `upload-pages-artifact`, `deploy-pages`).
+3. The build's `--base-href` comes from `configure-pages` (for example `/Dictation_App/`). If Pages is not enabled yet, it falls back to `/<repository>/`.
+
+Before the first deploy, open the repository on GitHub → **Settings → Pages → Build and deployment → Source: GitHub Actions**. Pushing this branch does not turn that setting on by itself. After it is on, a push to `groq` or `main` publishes the site, usually at `https://ullas9525.github.io/Dictation_App/`.
 
 ---
 

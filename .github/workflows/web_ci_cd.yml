@@ -1,0 +1,100 @@
+name: Web CI/CD
+
+on:
+  pull_request:
+  push:
+    branches:
+      - groq
+      - main
+
+# Pages deployment needs an id token. Pull requests only run the verify job.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: web-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Analyze
+        run: flutter analyze --no-fatal-infos
+
+      - name: Test
+        run: flutter test
+
+      # configure-pages reports the path GitHub Pages will serve. It can fail
+      # before Pages is switched to "GitHub Actions", so the build falls back
+      # to /<repository>/ (or / for a *.github.io site). Flutter requires the
+      # value to start and end with a slash. Pull requests use the same rule
+      # and do not call configure-pages.
+      - name: Configure GitHub Pages
+        id: pages
+        if: github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/configure-pages@v5
+
+      - name: Resolve base href
+        id: base
+        run: |
+          set -eu
+          BASE="${{ steps.pages.outputs.base_path }}"
+          if [ -z "$BASE" ]; then
+            REPO="${GITHUB_REPOSITORY#*/}"
+            case "$REPO" in
+              *.github.io) BASE="/" ;;
+              *) BASE="/$REPO" ;;
+            esac
+          fi
+          if [ -z "$BASE" ] || [ "$BASE" = "/" ]; then
+            HREF="/"
+          else
+            case "$BASE" in
+              /*) ;;
+              *) BASE="/$BASE" ;;
+            esac
+            case "$BASE" in
+              */) HREF="$BASE" ;;
+              *) HREF="$BASE/" ;;
+            esac
+          fi
+          echo "href=$HREF" >> "$GITHUB_OUTPUT"
+          echo "Building with --base-href $HREF"
+
+      - name: Build web
+        run: flutter build web --release --base-href "${{ steps.base.outputs.href }}"
+
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/groq' || github.ref == 'refs/heads/main')
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy:
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/groq' || github.ref == 'refs/heads/main')
+    needs: verify
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
